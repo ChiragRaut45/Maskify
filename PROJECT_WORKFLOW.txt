@@ -1,0 +1,244 @@
+MASKIFY PROJECT WORKFLOW
+
+1. App Startup and Navigation
+-----------------------------
+- File: lib/main.dart
+  - `main()` initializes Flutter and Firebase with `Firebase.initializeApp(...)`.
+  - The app uses `MaterialApp` with theme `UnhingedTheme.darkTheme()`.
+  - Home is `AuthCheckScreen()` from `lib/features/auth/screens/auth_check_screen.dart`.
+  - Routes are registered in `lib/routes/app_routes.dart`.
+
+- File: lib/routes/app_routes.dart
+  - Defines named routes for login, profile, home, communities, posts, chat, notifications, and more.
+  - Example: `AppRoutes.chatDetail` creates `ChatDetailScreen(chatId: ..., otherId: ..., otherName: ...)`.
+  - `createPost` route can receive an `initialCommunity` argument.
+
+2. Authentication Flow
+----------------------
+- File: lib/core/services/auth_service.dart
+  - Singleton `AuthService` wraps `FirebaseAuth` and `FirestoreService`.
+  - `signInWithGoogle()` uses `GoogleSignIn`, obtains credentials, and signs in with Firebase.
+  - `getCurrentUser()` fetches Firebase current user and loads Firestore profile from `users/{uid}`.
+  - `createAnonymousCharacter(...)` signs in anonymously and creates a `UserModel` in Firestore.
+  - Future ready methods exist for email/password sign-in and verification.
+
+- File: lib/features/auth/screens/auth_check_screen.dart
+  - Checks `FirebaseAuth.instance.currentUser`.
+  - If not signed in or email unverified, navigates to `/login`.
+  - If signed in and profile exists in Firestore, navigates to `/home`.
+
+- File: lib/models/user_model.dart
+  - Firestore user document fields:
+    - `username`, `avatar`, `bio`, `level`, `tags`, `createdAt`
+    - optional `_googleEmail`, `_googleId`
+  - Stored in collection: `users`.
+
+3. Post Creation and Feed
+--------------------------
+- File: lib/features/post/screens/create_post_screen.dart
+  - UI form captures:
+    - post type (`PostType` from `lib/core/constants/enums.dart`)
+    - selected community
+    - post content
+    - tags string
+  - `_loadCommunities()` loads accessible communities via `FirestoreService.getAccessibleCommunities()`.
+  - `_createPost()` validates content and current user, builds `PostModel`, then calls `FirestoreService.createPost(post)`.
+  - On success, it clears the form and navigates back.
+
+- File: lib/models/post_model.dart
+  - Fields in a post document:
+    - `userId`, `username`, `avatar`, `content`, `type`, `postTags`, `community`
+    - `upvotes`, `downvotes`, `createdAt`, `updatedAt`
+  - Stored in collection: `posts`.
+
+- File: lib/core/services/firestore_service.dart` (posts section)
+  - `createPost(PostModel post)` -> adds a doc to `posts`.
+  - `getPostsStream()` -> returns latest 50 posts ordered by `createdAt DESC`.
+  - `getPostStream(postId)` -> live stream of a single post.
+  - `upvotePost()` / `downvotePost()` use Firestore transactions to update `upvotes`/`downvotes` arrays.
+  - `likePost()` and `unlikePost()` use a `likes` subcollection under a post.
+  - `deletePost()` and `updatePost()` update/remove the post document.
+
+- File: lib/features/post/screens/post_detail_screen.dart
+  - Uses `getPostStream(postId)` for live post updates.
+  - Shows content, comments, votes, edit/delete buttons for owner.
+  - Calls `_postComment()`, `_editPost()`, `_deletePost()`, `_upvotePost()`, `_downvotePost()`.
+  - Comments and replies are managed through Firestore subcollections.
+
+4. Comments and Replies
+------------------------
+- `posts/{postId}/comments` contains comment documents.
+- `posts/{postId}/comments/{commentId}/replies` contains reply documents.
+
+- File: lib/models/comment_model.dart
+  - Comment fields: `userId`, `username`, `avatar`, `role`, `content`, `upvotes`, `downvotes`, `createdAt`, `updatedAt`
+  - Stored by `FirestoreService.createComment()` and `createReply()`.
+
+- File: lib/core/services/firestore_service.dart` (comments replies)
+  - `createComment(postId, comment)` adds comment doc with timestamp and current user ID.
+  - `getComments(postId)` streams comments for a post.
+  - `updateComment()`, `deleteComment()`, and `deleteCommentThread()` manage comment lifecycle.
+  - `createReply()`, `getReplies()`, `upvoteReply()`, `downvoteReply()`, `updateReply()`, `deleteReply()` manage nested replies.
+
+5. Community Creation and Membership
+------------------------------------
+- File: lib/features/community/screens/create_community_screen.dart
+  - UI form captures community name, description, and privacy toggle.
+  - Validates name length and description.
+  - Builds `CommunityModel` and calls `FirestoreService.createCommunity(community)`.
+  - Adds the creator as admin and first member.
+
+- File: lib/models/community_model.dart
+  - Community document fields:
+    - `name`, `description`, `icon`, `creatorId`, `isPrivate`
+    - `admins`, `members`, `pendingRequests`, `memberCount`, `postCount`, `createdAt`
+  - Stored in collection: `communities`.
+
+- File: lib/core/services/firestore_service.dart` (communities)
+  - `createCommunity()` adds the community document.
+  - `getCommunities()` streams public or all communities.
+  - `getAccessibleCommunities()` returns public communities plus private communities where current user is a member.
+  - `getMyCommunitiesStream(userId)` streams communities where the user is a member.
+  - `getCommunityStream(communityId)` streams a single community.
+  - `joinCommunity(communityId, userId)` handles both public joins and private join requests.
+    - For private communities, adds `userId` to `pendingRequests` and sends a notification.
+    - For public communities, adds `userId` to `members` and increments `memberCount`.
+  - `approveJoinRequest()` and `rejectJoinRequest()` manage private community approval.
+  - `leaveCommunity()` removes a member and decrements count.
+  - `deleteCommunity()` deletes the community document.
+
+- File: lib/features/community/screens/community_detail_screen.dart
+  - Displays community details with join/leave controls.
+  - If the current user is community owner or admin, shows pending join request approval options.
+  - Uses `FirestoreService.getCommunityStream()` to keep UI live.
+
+6. Secure Chat and End-to-End Encryption
+----------------------------------------
+- File: lib/core/services/chat_encryption_service.dart
+  - Implements secure key management with `cryptography` and `flutter_secure_storage`.
+  - Generates X25519 key pairs and stores them in secure storage per user.
+  - Uses HKDF to derive symmetric keys from the shared secret.
+  - Uses `AesGcm.with256bits()` for authenticated encryption.
+  - Key backup and recovery:
+    - `createEncryptedBackup(userId, recoveryPassphrase)` encrypts the local key ring with PBKDF2-derived key.
+    - `recoverFromEncryptedBackup(...)` decrypts backup and restores keys.
+  - `encryptForDirectMessage(...)` steps:
+    1. ensure sender keyring exists (`_getOrCreateKeyring`).
+    2. load sender private key pair.
+    3. parse recipient public key.
+    4. derive shared secret via X25519.
+    5. derive AES key with HKDF using `chatId` context.
+    6. encrypt plaintext with AES-GCM using `chatId` as AAD.
+    7. return ciphertext, nonce, mac, and sender/recipient key metadata.
+  - `decryptDirectMessage(...)` steps:
+    1. load local keyring for current user.
+    2. parse remote public key.
+    3. try each local key record to derive shared secret and decrypt.
+    4. return plaintext when decryption succeeds.
+
+- File: lib/core/services/firestore_service.dart` (chat section)
+  - `ensureCurrentUserEncryptionReady()` ensures current user's public key and key ID are stored in `users/{uid}`.
+  - `_getUserChatCryptoInfo(userId)` reads a remote user profile to fetch their `_chatPublicKey` and `_chatCurrentKeyId`.
+  - `getOrCreateDirectChat(otherUserId)` creates a chat document with deterministic ID `direct_{uid1}_{uid2}`.
+  - `sendEncryptedDirectMessage(...)`:
+    - ensures current user encryption readiness.
+    - fetches recipient public key and key ID.
+    - gets sender public key and key ID.
+    - encrypts plaintext via `ChatEncryptionService.encryptForDirectMessage(...)`.
+    - writes an encrypted message doc under `chats/{chatId}/messages`.
+    - updates `chats/{chatId}` metadata: `lastMessage`, `lastSenderId`, `lastMessageTime`, and unread counts.
+  - `getDecryptedDirectMessages(...)`:
+    - streams messages from `chats/{chatId}/messages`.
+    - for each message, if `isEncrypted` is true, attempts decryption using `ChatEncryptionService.decryptDirectMessage(...)`.
+    - caches decrypted content per message.
+    - if decryption fails, content becomes `[Unable to decrypt message]`.
+  - `markDirectChatAsRead(chatId)` sets the user’s unread count to 0.
+  - `deleteDirectChat(chatId)` removes all messages and deletes the chat.
+
+- File: lib/features/chat/screens/chat_detail_screen.dart
+  - Calls `ensureCurrentUserEncryptionReady()` in `initState()`.
+  - Displays decrypted messages using `FirestoreService.getDecryptedDirectMessages()`.
+  - `_sendMessage()` calls `FirestoreService.sendEncryptedDirectMessage()`.
+  - Clears or deletes chat from the UI.
+
+- File: lib/features/chat/screens/chat_list_screen.dart
+  - Streams chat list via `FirestoreService.getUserChats(userId)`.
+  - Opens `ChatDetailScreen` with the deterministic chat ID.
+  - Resolves other participant username for display.
+
+- File: lib/models/chat_model.dart
+  - Chat fields: `participants`, `lastMessage`, `lastSenderId`, `lastMessageTime`, `unreadCount`.
+  - Messages are stored separately in the `messages` subcollection.
+
+- File: lib/models/chat_model.dart` (MessageModel)
+  - Message fields:
+    - `senderId`, `recipientId`, `senderUsername`, `content`, `timestamp`, `isRead`, `isEncrypted`
+    - If encrypted, stores `cipherText`, `nonce`, `mac`, `senderPublicKey`, `recipientPublicKey`, `senderKeyId`, `recipientKeyId`.
+
+7. Database Collections and Structure
+-------------------------------------
+- `users/{userId}`
+  - `username`, `avatar`, `bio`, `level`, `tags`, `createdAt`
+  - encrypted chat metadata: `_chatPublicKey`, `_chatCurrentKeyId`, `_chatKeyUpdatedAt`
+  - key backups: `users/{userId}/chat_key_backups/main`
+
+- `posts/{postId}`
+  - `userId`, `username`, `avatar`, `content`, `type`, `postTags`, `community`
+  - `upvotes`, `downvotes`, `createdAt`, `updatedAt`
+
+- `posts/{postId}/likes/{userId}`
+  - `userId`, `createdAt`
+
+- `posts/{postId}/comments/{commentId}`
+  - comment document with role, content, votes, timestamps.
+
+- `posts/{postId}/comments/{commentId}/replies/{replyId}`
+  - nested reply documents.
+
+- `communities/{communityId}`
+  - `name`, `description`, `icon`, `creatorId`, `isPrivate`
+  - `admins`, `members`, `pendingRequests`, `memberCount`, `postCount`, `createdAt`
+
+- `chats/{chatId}`
+  - `participants`, `lastMessage`, `lastSenderId`, `lastMessageTime`, `updatedAt`, `unreadCount`
+
+- `chats/{chatId}/messages/{messageId}`
+  - message content and encryption metadata.
+
+- `notifications/{notificationId}`
+  - recipient notifications for join requests, etc.
+
+8. Feature Flow Summary
+------------------------
+- User signs in or creates an anonymous character.
+- `AuthCheckScreen` routes authenticated users to home.
+- Home uses `BottomNavWrapper` and tab-based navigation for main features.
+- Community screens allow creating communities and browsing membership.
+- Post creation uses community selection and creates Firestore documents.
+- Post detail screens show live post updates, comments, replies, and voting.
+- Direct chat uses deterministic chat IDs and secure key exchange.
+- Messages are encrypted client-side before Firestore storage.
+- Message decryption happens client-side when messages stream into `ChatDetailScreen`.
+
+9. Key Files to Inspect for Each Feature
+-----------------------------------------
+- App entry and routes: `lib/main.dart`, `lib/routes/app_routes.dart`
+- Authentication: `lib/core/services/auth_service.dart`, `lib/features/auth/screens/auth_check_screen.dart`
+- User profile: `lib/features/profile/screens/profile_screen.dart`, `lib/features/profile/screens/profile_edit_screen.dart`
+- Post creation: `lib/features/post/screens/create_post_screen.dart`
+- Post detail: `lib/features/post/screens/post_detail_screen.dart`
+- Community creation and details: `lib/features/community/screens/create_community_screen.dart`, `lib/features/community/screens/community_detail_screen.dart`
+- Chat list and chat view: `lib/features/chat/screens/chat_list_screen.dart`, `lib/features/chat/screens/chat_detail_screen.dart`
+- Firestore services: `lib/core/services/firestore_service.dart`
+- Chat encryption: `lib/core/services/chat_encryption_service.dart`
+
+10. Notes on Encryption and Security
+------------------------------------
+- Encryption keys are stored locally using `flutter_secure_storage`.
+- Public keys are published in the user Firestore profile so other users can send encrypted messages.
+- The shared secret derivation uses X25519 and HKDF, making each chat key unique to the chat ID.
+- AES-GCM provides authenticated encryption; the message integrity is validated during decryption.
+- Messages are never encrypted and decrypted on the server side; encryption happens in the app.
+- If key rotation occurs, users can recover keys using a passphrase-encrypted backup stored in Firestore.
+
+This file documents the major runtime behavior and architecture of Maskify based on the current codebase.
